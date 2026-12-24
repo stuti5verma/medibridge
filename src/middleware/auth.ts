@@ -3,6 +3,7 @@ import { eq } from 'drizzle-orm';
 import { db } from '../db/index.ts';
 import { users } from '../db/schema.ts';
 import { adminAuth } from '../lib/firebase-admin.ts';
+import { getSupabaseAdmin, isSupabaseAuthServerConfigured } from '../lib/supabase-admin.ts';
 import { verifySessionToken } from '../lib/security.ts';
 
 export interface AuthenticatedUser {
@@ -19,6 +20,62 @@ export interface AuthenticatedUser {
 
 export interface AuthRequest extends Request {
   authUser?: AuthenticatedUser;
+}
+
+async function resolveExternalAuthUser(params: {
+  uid: string;
+  email: string;
+  displayName: string;
+  avatarUrl: string;
+  fallbackDomain: string;
+}) {
+  const email = params.email.toLowerCase();
+  const existing = await db
+    .select()
+    .from(users)
+    .where(eq(users.uid, params.uid))
+    .limit(1);
+
+  let dbUser = existing[0];
+  if (!dbUser && email) {
+    const byEmail = await db
+      .select()
+      .from(users)
+      .where(eq(users.email, email))
+      .limit(1);
+    if (byEmail[0]) {
+      const [updated] = await db
+        .update(users)
+        .set({ uid: params.uid, updatedAt: new Date() })
+        .where(eq(users.id, byEmail[0].id))
+        .returning();
+      dbUser = updated;
+    }
+  }
+
+  if (!dbUser) {
+    const resolvedEmail = email || `${params.uid}@${params.fallbackDomain}`;
+    const [created] = await db
+      .insert(users)
+      .values({
+        uid: params.uid,
+        email: resolvedEmail,
+        role: 'patient',
+        fullName: params.displayName,
+        avatarUrl: params.avatarUrl,
+        preferredLanguage: 'en',
+        isDemo: false,
+        isActive: true,
+      })
+      .onConflictDoUpdate({
+        target: users.uid,
+        set: { email: resolvedEmail, updatedAt: new Date() },
+      })
+      .returning();
+    dbUser = created;
+  }
+
+  return dbUser;
 }
 
 export async function requireAuth(
@@ -83,54 +140,49 @@ export async function requireAuth(
       return;
     }
 
-    // 2. Firebase Auth ID Token (Google Sign-In)
-    const decoded = await adminAuth.verifyIdToken(token);
-    const email = (decoded.email || '').toLowerCase();
-    const uid = decoded.uid;
-    const displayName = decoded.name || email.split('@')[0] || 'Care Member';
-
-    const existing = await db
-      .select()
-      .from(users)
-      .where(eq(users.uid, uid))
-      .limit(1);
-
-    let dbUser = existing[0];
-    if (!dbUser && email) {
-      const byEmail = await db
-        .select()
-        .from(users)
-        .where(eq(users.email, email))
-        .limit(1);
-      if (byEmail[0]) {
-        const [updated] = await db
-          .update(users)
-          .set({ uid, updatedAt: new Date() })
-          .where(eq(users.id, byEmail[0].id))
-          .returning();
-        dbUser = updated;
+    // 2. Supabase Auth JWT (preferred when configured)
+    let dbUser;
+    if (isSupabaseAuthServerConfigured()) {
+      const supabaseAdmin = getSupabaseAdmin();
+      if (!supabaseAdmin) {
+        res.status(401).json({ error: 'Authentication service is unavailable.' });
+        return;
       }
-    }
-
-    if (!dbUser) {
-      const [created] = await db
-        .insert(users)
-        .values({
-          uid,
-          email: email || `${uid}@firebase.local`,
-          role: 'patient',
-          fullName: displayName,
-          avatarUrl: decoded.picture || '',
-          preferredLanguage: 'en',
-          isDemo: false,
-          isActive: true,
-        })
-        .onConflictDoUpdate({
-          target: users.uid,
-          set: { email: email || `${uid}@firebase.local`, updatedAt: new Date() },
-        })
-        .returning();
-      dbUser = created;
+      const { data, error } = await supabaseAdmin.auth.getUser(token);
+      if (error || !data?.user) {
+        res.status(401).json({ error: 'Invalid or expired Supabase session token.' });
+        return;
+      }
+      const sbUser = data.user;
+      const meta = (sbUser.user_metadata || {}) as Record<string, unknown>;
+      const email = (sbUser.email || '').toLowerCase();
+      const displayName =
+        (typeof meta['full_name'] === 'string' && meta['full_name']) ||
+        (typeof meta['name'] === 'string' && meta['name']) ||
+        email.split('@')[0] ||
+        'Care Member';
+      const avatarUrl =
+        (typeof meta['avatar_url'] === 'string' && meta['avatar_url']) ||
+        (typeof meta['picture'] === 'string' && meta['picture']) ||
+        '';
+      dbUser = await resolveExternalAuthUser({
+        uid: sbUser.id,
+        email,
+        displayName,
+        avatarUrl,
+        fallbackDomain: 'supabase.local',
+      });
+    } else {
+      // 3. Legacy Firebase Auth ID Token fallback (until Supabase Auth secrets are added)
+      const decoded = await adminAuth.verifyIdToken(token);
+      const email = (decoded.email || '').toLowerCase();
+      dbUser = await resolveExternalAuthUser({
+        uid: decoded.uid,
+        email,
+        displayName: decoded.name || email.split('@')[0] || 'Care Member',
+        avatarUrl: decoded.picture || '',
+        fallbackDomain: 'firebase.local',
+      });
     }
 
     if (!dbUser.isActive) {

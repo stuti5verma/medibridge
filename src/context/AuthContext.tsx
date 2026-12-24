@@ -1,6 +1,10 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
-import { onAuthStateChanged } from 'firebase/auth';
-import { auth, logOutFirebase, signInWithGoogle } from '../lib/firebase.ts';
+import {
+  isSupabaseAuthConfigured,
+  signInWithSupabaseGoogle,
+  signOutSupabase,
+  supabase,
+} from '../lib/supabase.ts';
 import type { AuthUser } from '../lib/types.ts';
 import type { LangCode } from '../lib/i18n.ts';
 
@@ -54,9 +58,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const getActiveToken = useCallback(async (): Promise<string | null> => {
     if (sessionToken) return sessionToken;
-    const fbUser = auth.currentUser;
-    if (fbUser) {
-      return await fbUser.getIdToken();
+    if (supabase) {
+      const { data } = await supabase.auth.getSession();
+      if (data.session?.access_token) {
+        return data.session.access_token;
+      }
     }
     return null;
   }, [sessionToken]);
@@ -116,15 +122,36 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, [getActiveToken]);
 
   useEffect(() => {
-    const unsub = onAuthStateChanged(auth, async (fbUser) => {
-      if (fbUser && !sessionToken) {
-        const idToken = await fbUser.getIdToken();
-        await loadMe(idToken);
+    if (!supabase) {
+      if (!sessionToken) setLoading(false);
+      return;
+    }
+
+    let active = true;
+    supabase.auth.getSession().then(({ data }) => {
+      if (!active) return;
+      if (data.session?.access_token && !sessionToken) {
+        loadMe(data.session.access_token);
       } else if (!sessionToken) {
         setLoading(false);
       }
     });
-    return () => unsub();
+
+    const { data: listener } = supabase.auth.onAuthStateChange((_event, session) => {
+      if (session?.access_token && !sessionToken) {
+        loadMe(session.access_token);
+      } else if (!session && !sessionToken) {
+        setUser(null);
+        setProfile(null);
+        setUnreadCount(0);
+        setLoading(false);
+      }
+    });
+
+    return () => {
+      active = false;
+      listener.subscription.unsubscribe();
+    };
   }, [loadMe, sessionToken]);
 
   const loginWithEmail = async (email: string, password: string) => {
@@ -165,10 +192,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   };
 
   const loginWithGoogleAccount = async () => {
-    const cred = await signInWithGoogle();
-    const idToken = await cred.user.getIdToken();
+    if (!isSupabaseAuthConfigured) {
+      throw new Error(
+        'Supabase Auth is not configured yet. Add VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY in your Secrets panel.',
+      );
+    }
     setSessionToken(null);
-    await loadMe(idToken);
+    await signInWithSupabaseGoogle();
   };
 
   const logout = async () => {
@@ -178,8 +208,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setUnreadCount(0);
     setLargeTextState(false);
     setHighContrastState(false);
-    if (auth.currentUser) {
-      await logOutFirebase();
+    if (supabase) {
+      await signOutSupabase();
     }
   };
 

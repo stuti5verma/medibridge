@@ -3,6 +3,7 @@
   "appId": "1:183802027693:web:d226b7df4d4e3f49d83024",
   "apiKey": "AIzaSyCVK0yP0t7zfqmjS6PayI8ZW_lIQt4nmng",
   "authDomain": "soy-antonym-vtpdm.firebaseapp.com",
+  "firestoreDatabaseId": "ai-studio-medibridge-bf2f519a-94f9-4549-9c96-108c9e16a331",
   "storageBucket": "soy-antonym-vtpdm.firebasestorage.app",
   "messagingSenderId": "183802027693",
   "measurementId": "",

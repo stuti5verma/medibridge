@@ -10,7 +10,7 @@ import { and, desc, eq, inArray, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { createServer as createViteServer } from 'vite';
 
-import { db } from './src/db/index.ts';
+import { db, isUsingDatabaseUrl } from './src/db/index.ts';
 import {
   aiChatMessages,
   auditLogs,
@@ -50,6 +50,14 @@ import {
   triageSymptomReportWithGemini,
 } from './src/lib/gemini.ts';
 import { ensureDemoDataSeeded } from './src/server/seedData.ts';
+import {
+  createSignedPrescriptionUrl,
+  downloadPrescriptionFromStorage,
+  isSupabaseAuthServerConfigured,
+  isSupabaseStorageConfigured,
+  isSupabaseStorageUri,
+  uploadPrescriptionToStorage,
+} from './src/lib/supabase-admin.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -126,7 +134,13 @@ function handleServerError(res: express.Response, err: unknown, fallback: string
 // HEALTH & DEMO SEED
 // =========================================================
 app.get('/api/health', (_req, res) => {
-  res.json({ status: 'ok', service: 'MediBridge API' });
+  res.json({
+    status: 'ok',
+    service: 'MediBridge API',
+    databaseProvider: isUsingDatabaseUrl() ? 'supabase_postgres' : 'cloudsql_fallback',
+    supabaseAuthConfigured: isSupabaseAuthServerConfigured(),
+    supabaseStorageConfigured: isSupabaseStorageConfigured(),
+  });
 });
 
 app.post('/api/auth/demo-seed', async (_req, res) => {
@@ -812,12 +826,22 @@ async function loadPrescriptionsWithMeds(rows: (typeof prescriptions.$inferSelec
   const stationMap: Record<number, string> = {};
   for (const s of allStations) stationMap[s.id] = s.name;
 
-  return rows.map((r) => ({
-    ...r,
-    patientName: userNameMap[r.patientId] || 'Unknown patient',
-    stationName: r.stationId ? stationMap[r.stationId] || '' : '',
-    medications: meds.filter((m) => m.prescriptionId === r.id),
-  }));
+  return Promise.all(
+    rows.map(async (r) => {
+      const hasStorageFile = isSupabaseStorageUri(r.fileUrl);
+      const resolvedUrl = hasStorageFile
+        ? await createSignedPrescriptionUrl(r.fileUrl || '', 3600)
+        : r.fileUrl || '';
+      return {
+        ...r,
+        fileUrl: resolvedUrl,
+        hasStorageFile,
+        patientName: userNameMap[r.patientId] || 'Unknown patient',
+        stationName: r.stationId ? stationMap[r.stationId] || '' : '',
+        medications: meds.filter((m) => m.prescriptionId === r.id),
+      };
+    }),
+  );
 }
 
 app.get('/api/prescriptions', requireAuth, async (req: AuthRequest, res) => {
@@ -857,7 +881,18 @@ app.post('/api/prescriptions/upload', requireAuth, upload.single('file'), async 
       .limit(1);
     const stationIdRaw = req.body?.stationId ? parseInt(String(req.body.stationId), 10) : profile?.assignedStationId ?? null;
     const doctorName = typeof req.body?.doctorName === 'string' ? req.body.doctorName.slice(0, 120) : '';
-    const base64Data = file.buffer.toString('base64');
+    const useSupabaseStorage = isSupabaseStorageConfigured();
+    let storedFileUrl = '';
+    let base64Data: string | null = null;
+    if (useSupabaseStorage) {
+      storedFileUrl = await uploadPrescriptionToStorage({
+        patientId: u.id,
+        buffer: file.buffer,
+        mimeType: file.mimetype,
+      });
+    } else {
+      base64Data = file.buffer.toString('base64');
+    }
 
     const [created] = await db
       .insert(prescriptions)
@@ -866,6 +901,7 @@ app.post('/api/prescriptions/upload', requireAuth, upload.single('file'), async 
         stationId: Number.isFinite(stationIdRaw) ? stationIdRaw : null,
         doctorName,
         prescriptionDate: todayStr(),
+        fileUrl: storedFileUrl,
         fileMimeType: file.mimetype,
         fileOriginalName: file.originalname.replace(/[^a-zA-Z0-9._-]/g, '_'),
         fileDataBase64: base64Data,
@@ -906,12 +942,17 @@ app.post('/api/prescriptions/:id/extract', requireAuth, aiLimiter, async (req: A
       res.status(403).json({ error: 'Access denied.' });
       return;
     }
-    if (!rx.fileDataBase64) {
-      res.status(400).json({ error: 'This demo prescription does not have an inline uploaded binary. Upload a new prescription image or PDF to run live AI extraction.' });
+    let base64ForOcr = rx.fileDataBase64 || '';
+    if (!base64ForOcr && isSupabaseStorageUri(rx.fileUrl)) {
+      const downloaded = await downloadPrescriptionFromStorage(rx.fileUrl || '');
+      base64ForOcr = downloaded.toString('base64');
+    }
+    if (!base64ForOcr) {
+      res.status(400).json({ error: 'This demo prescription does not have an uploaded file binary. Upload a new prescription image or PDF to run live AI extraction.' });
       return;
     }
 
-    const extracted = await extractPrescriptionWithGemini(rx.fileDataBase64, rx.fileMimeType || 'image/jpeg');
+    const extracted = await extractPrescriptionWithGemini(base64ForOcr, rx.fileMimeType || 'image/jpeg');
 
     await db.delete(prescriptionMedications).where(eq(prescriptionMedications.prescriptionId, rx.id));
 

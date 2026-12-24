@@ -60,6 +60,7 @@ export interface PrescriptionRecord {
   fileMimeType: string;
   fileOriginalName: string;
   fileDataBase64?: string | null;
+  hasStorageFile?: boolean;
   status: string;
   aiUnclearNotes: string;
   pharmacistNotes: string;

@@ -905,7 +905,7 @@ export function PatientPortal() {
                           </ul>
                         </div>
                         <div className="flex flex-wrap gap-2">
-                          {rx.status !== 'approved' && rx.fileDataBase64 && (
+                          {rx.status !== 'approved' && (rx.fileDataBase64 || rx.hasStorageFile) && (
                             <button
                               type="button"
                               onClick={() => handleExtractRx(rx.id)}
