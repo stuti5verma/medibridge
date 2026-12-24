@@ -1,5 +1,6 @@
 import { eq, sql } from 'drizzle-orm';
 import { db } from '../db/index.ts';
+import { ensureDatabaseSchema } from '../db/ensureSchema.ts';
 import {
   aiChatMessages,
   auditLogs,
@@ -35,6 +36,7 @@ function dateOffset(daysFromToday: number): string {
 export const DEMO_PASSWORD = 'DemoCare2026!';
 
 export async function ensureDemoDataSeeded(): Promise<{ seeded: boolean; message: string }> {
+  await ensureDatabaseSchema();
   const existingUsers = await db.select({ count: sql<number>`count(*)::int` }).from(users);
   const existingStations = await db
     .select({ count: sql<number>`count(*)::int` })

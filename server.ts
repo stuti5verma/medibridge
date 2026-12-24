@@ -2447,6 +2447,13 @@ async function start() {
   const port = Number(process.env['PORT'] || 3000);
   app.listen(port, '0.0.0.0', () => {
     console.log(`MediBridge server listening on http://0.0.0.0:${port}`);
+    ensureDemoDataSeeded()
+      .then((seedResult) => {
+        console.log(`Database ready: ${seedResult.message}`);
+      })
+      .catch((err) => {
+        console.error('Database startup initialization warning:', err);
+      });
   });
 }
 
